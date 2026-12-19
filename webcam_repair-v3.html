@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<title>Webcam Repair Magnifier + OCR</title>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  body { background: #000; overflow: hidden; font-family: sans-serif; color: #fff; width: 100vw; height: 100vh; }
+  
+  /* พื้นที่แสดงภาพเต็มจอ */
+  #viewport {
+    width: 100%; height: 100%;
+    position: relative;
+    overflow: hidden;
+    cursor: grab;
+    display: flex; align-items: center; justify-content: center;
+  }
+  #viewport:active { cursor: grabbing; }
+  
+  video {
+    max-width: 100%; max-height: 100%;
+    width: 100%; height: 100%;
+    object-fit: contain;
+    transform-origin: center center;
+    transition: transform 0.05s linear;
+  }
+
+  /* เส้นเล็งกึ่งกลาง (Crosshair) */
+  #crosshair {
+    position: fixed; inset: 0; pointer-events: none; z-index: 50; display: none;
+  }
+  #crosshair::before, #crosshair::after {
+    content: ''; position: absolute; background: rgba(0, 255, 100, 0.6);
+  }
+  #crosshair::before { top: 50%; left: 0; width: 100%; height: 1px; }
+  #crosshair::after { left: 50%; top: 0; height: 100%; width: 1px; }
+
+  /* ป้ายแจ้งเตือนสถานะสั้นๆ ด้านบน */
+  #toast {
+    display: none;
+    position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
+    background: rgba(0, 0, 0, 0.85); border: 1px solid #00d26a;
+    padding: 7px 16px; border-radius: 20px; font-size: 13px; color: #00ff88;
+    z-index: 250; pointer-events: none; white-space: nowrap;
+  }
+
+  /* ป้ายสถานะกำลังบันทึกวิดีโอ */
+  #recBadge {
+    display: none;
+    position: fixed; top: 16px; left: 16px;
+    background: rgba(180, 0, 0, 0.88); border: 1px solid #ff4d4d;
+    padding: 5px 12px; border-radius: 20px; font-size: 12px; font-weight: bold;
+    color: #fff; z-index: 210; align-items: center; gap: 6px;
+  }
+  #recBadge::before {
+    content: ''; width: 8px; height: 8px; border-radius: 50%; background: #fff;
+    animation: blink 1s infinite;
+  }
+  @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.2; } }
+
+  /* กล่องแสดงผลลัพธ์ OCR */
+  #ocrBox {
+    display: none;
+    position: fixed; top: 58px; left: 50%; transform: translateX(-50%);
+    background: rgba(15, 15, 15, 0.92);
+    border: 1px solid #00d26a;
+    padding: 12px 20px; border-radius: 8px;
+    z-index: 200; max-width: 85%; text-align: center;
+    box-shadow: 0 4px 16px rgba(0,0,0,0.6);
+  }
+  #ocrText {
+    font-size: 18px; font-weight: bold; color: #00ff88;
+    letter-spacing: 1px; user-select: text; word-break: break-word;
+  }
+
+  /* แถบควบคุมลอยด้านล่าง: แถวเดียว (Single Row) */
+  #controls {
+    position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%);
+    background: rgba(20, 20, 20, 0.88);
+    backdrop-filter: blur(6px);
+    padding: 8px 14px; border-radius: 10px;
+    border: 1px solid #444;
+    display: flex; flex-direction: row; flex-wrap: nowrap;
+    gap: 8px; align-items: center;
+    z-index: 100; max-width: 98vw;
+    overflow-x: auto; white-space: nowrap;
+    transition: opacity 0.2s, transform 0.2s;
+  }
+  #controls::-webkit-scrollbar { height: 4px; }
+  #controls::-webkit-scrollbar-thumb { background: #555; border-radius: 4px; }
+
+  /* ซ่อนแถบเมนูเมื่อเข้าโหมดเต็มจอ */
+  body.clean-full #controls {
+    opacity: 0; pointer-events: none; transform: translate(-50%, 20px);
+  }
+
+  .ctrl-group { display: flex; align-items: center; gap: 5px; font-size: 12px; flex-shrink: 0; }
+  input[type="range"] { width: 60px; cursor: pointer; accent-color: #00d26a; }
+  button {
+    background: #2d2d2d; color: #fff; border: 1px solid #555;
+    padding: 5px 9px; border-radius: 6px; cursor: pointer; font-size: 12px;
+    flex-shrink: 0;
+  }
+  button:hover { background: #444; }
+  button.active { background: #00a854; border-color: #00d26a; }
+  button#btnOCR { background: #1e4b8a; border-color: #3a7bd5; font-weight: bold; }
+  button#btnOCR:hover { background: #265fb0; }
+  button#btnRec.recording { background: #c00; border-color: #ff4d4d; font-weight: bold; }
+  button#btnFolder.selected { background: #006644; border-color: #00d26a; }
+  button#btnFull { background: #7a4b00; border-color: #d98a00; font-weight: bold; }
+  button#btnFull:hover { background: #9c6100; }
+  select {
+    background: #222; color: #fff; border: 1px solid #555;
+    padding: 4px 6px; border-radius: 6px; font-size: 12px;
+    max-width: 135px; flex-shrink: 0;
+  }
+</style>
+</head>
+<body>
+
+<div id="viewport">
+  <video id="video" autoplay playsinline></video>
+</div>
+<div id="crosshair"></div>
+<div id="recBadge">REC <span id="recTime">00:00</span></div>
+<div id="toast"></div>
+
+<div id="ocrBox">
+  <div id="ocrText">กำลังประมวลผล...</div>
+  <div style="margin-top:8px; display:flex; gap:8px; justify-content:center;">
+    <button onclick="navigator.clipboard.writeText(document.getElementById('ocrText').textContent)" style="padding:4px 10px; font-size:12px;">คัดลอกข้อความ</button>
+    <button onclick="document.getElementById('ocrBox').style.display='none'" style="padding:4px 10px; font-size:12px;">ปิด</button>
+  </div>
+</div>
+
+<div id="controls">
+  <select id="camSelect" title="เลือกกล้อง"></select>
+
+  <div class="ctrl-group">
+    <label>ซูม:<span id="zoomVal">1.0</span>x</label>
+    <input type="range" id="zoom" min="1" max="8" step="0.1" value="1">
+  </div>
+
+  <div class="ctrl-group">
+    <label>แสง</label>
+    <input type="range" id="brightness" min="0.5" max="2.5" step="0.05" value="1">
+  </div>
+
+  <div class="ctrl-group">
+    <label>คอนทราสต์</label>
+    <input type="range" id="contrast" min="0.5" max="2.5" step="0.05" value="1">
+  </div>
+
+  <button id="btnCross">เป้าเล็ง</button>
+  <button id="btnRotate">หมุน90°</button>
+  <button id="btnFlipH">กลับซ้ายขวา</button>
+  <button id="btnFlipV">กลับบนล่าง</button>
+  <button id="btnFreeze">หยุดภาพ</button>
+  <button id="btnSnap">แคปภาพ</button>
+  <button id="btnRec">บันทึกวิดีโอ</button>
+  <button id="btnFolder" title="เลือกโฟลเดอร์เก็บไฟล์">ที่เก็บ</button>
+  <button id="btnOCR">อ่านIC</button>
+  <button id="btnReset">รีเซ็ต</button>
+  <button id="btnFull">เต็มจอ</button>
+</div>
+
+<script>
+const video = document.getElementById('video');
+const camSelect = document.getElementById('camSelect');
+const zoomInput = document.getElementById('zoom');
+const zoomVal = document.getElementById('zoomVal');
+const brightInput = document.getElementById('brightness');
+const contrastInput = document.getElementById('contrast');
+const crosshair = document.getElementById('crosshair');
+const toast = document.getElementById('toast');
+const recBadge = document.getElementById('recBadge');
+const recTimeEl = document.getElementById('recTime');
+const btnRec = document.getElementById('btnRec');
+const btnFolder = document.getElementById('btnFolder');
+
+let toastTimer = null;
+let dirHandle = null;
+let mediaRecorder = null;
+let recChunks = [];
+let recTimer = null;
+let recSeconds = 0;
+
+let state = {
+  scale: 1, panX: 0, panY: 0,
+  flipH: 1, flipV: 1, rotate: 0,
+  dragging: false, startX: 0, startY: 0,
+  frozen: false, stream: null
+};
+
+function showToast(msg, ms = 2500) {
+  toast.textContent = msg;
+  toast.style.display = 'block';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.style.display = 'none'; }, ms);
+}
+
+function getTimestamp() {
+  const d = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+}
+
+// 1. ค้นหาและเปิดกล้อง
+async function getCameras() {
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const videoDevices = devices.filter(d => d.kind === 'videoinput');
+  const currentVal = camSelect.value;
+  camSelect.innerHTML = videoDevices.map((d, i) => 
+    `<option value="${d.deviceId}">${d.label || 'Webcam ' + (i+1)}</option>`
+  ).join('');
+  if (currentVal && videoDevices.some(d => d.deviceId === currentVal)) {
+    camSelect.value = currentVal;
+  }
+}
+
+async function startCamera(deviceId) {
+  if (state.stream) state.stream.getTracks().forEach(t => t.stop());
+  const constraints = {
+    video: {
+      deviceId: deviceId ? { exact: deviceId } : undefined,
+      width: { ideal: 1920 },
+      height: { ideal: 1080 }
+    }
+  };
+  try {
+    state.stream = await navigator.mediaDevices.getUserMedia(constraints);
+    video.srcObject = state.stream;
+    await getCameras();
+  } catch (err) {
+    alert('เปิดกล้องไม่สำเร็จ: ' + err.message);
+  }
+}
+
+camSelect.onchange = () => startCamera(camSelect.value);
+
+// 2. อัปเดตการซูม ลาก หมุน กลับด้าน และสีภาพ
+function updateTransform() {
+  zoomVal.textContent = state.scale.toFixed(1);
+  video.style.transform = `translate(${state.panX}px, ${state.panY}px) rotate(${state.rotate}deg) scale(${state.scale * state.flipH}, ${state.scale * state.flipV})`;
+  video.style.filter = `brightness(${brightInput.value}) contrast(${contrastInput.value})`;
+}
+
+zoomInput.oninput = () => { state.scale = parseFloat(zoomInput.value); updateTransform(); };
+brightInput.oninput = updateTransform;
+contrastInput.oninput = updateTransform;
+
+// 3. ซูมด้วยลูกกลิ้งเมาส์ & ลากภาพด้วยเมาส์
+const viewport = document.getElementById('viewport');
+viewport.onwheel = (e) => {
+  e.preventDefault();
+  let delta = e.deltaY < 0 ? 0.25 : -0.25;
+  state.scale = Math.min(8, Math.max(1, state.scale + delta));
+  zoomInput.value = state.scale;
+  updateTransform();
+};
+
+viewport.onmousedown = (e) => {
+  state.dragging = true;
+  state.startX = e.clientX - state.panX;
+  state.startY = e.clientY - state.panY;
+};
+window.onmousemove = (e) => {
+  if (!state.dragging) return;
+  state.panX = e.clientX - state.startX;
+  state.panY = e.clientY - state.startY;
+  updateTransform();
+};
+window.onmouseup = () => state.dragging = false;
+
+viewport.ondblclick = () => toggleFullScreen();
+
+// 4. จัดการโหมดเต็มจอ
+function toggleFullScreen() {
+  if (!document.fullscreenElement) {
+    document.documentElement.requestFullscreen().catch(() => {});
+    document.body.classList.add('clean-full');
+    showToast('โหมดเต็มจอ — กด ESC หรือดับเบิลคลิกเพื่อออก');
+  } else {
+    document.exitFullscreen().catch(() => {});
+    document.body.classList.remove('clean-full');
+  }
+}
+
+document.addEventListener('fullscreenchange', () => {
+  if (!document.fullscreenElement) document.body.classList.remove('clean-full');
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    document.body.classList.remove('clean-full');
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  }
+});
+
+// 5. ปุ่มเลือกที่เก็บไฟล์ (Folder Picker + Fallback)
+async function saveBlobToTarget(blob, filename) {
+  if (dirHandle) {
+    try {
+      const fileHandle = await dirHandle.getFileHandle(filename, { create: true });
+      const writable = await fileHandle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      showToast(`บันทึกแล้ว: ${dirHandle.name}/${filename}`);
+      return;
+    } catch (err) {
+      showToast('บันทึกลงโฟลเดอร์ไม่สำเร็จ ดาวน์โหลดแทน: ' + err.message, 3500);
+    }
+  }
+  // Fallback: ดาวน์โหลดเข้า Downloads ปกติ
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast(`ดาวน์โหลดแล้ว: ${filename}`);
+}
+
+btnFolder.onclick = async () => {
+  if (!window.showDirectoryPicker) {
+    alert('เบราว์เซอร์นี้ไม่รองรับการเลือกโฟลเดอร์โดยตรง ไฟล์จะถูกบันทึกลงโฟลเดอร์ Downloads');
+    return;
+  }
+  try {
+    dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+    btnFolder.textContent = `ที่เก็บ: ${dirHandle.name.slice(0, 8)}`;
+    btnFolder.classList.add('selected');
+    showToast(`เลือกที่เก็บไฟล์: ${dirHandle.name}`);
+  } catch (err) {
+    if (err.name !== 'AbortError') showToast('เลือกโฟลเดอร์ไม่สำเร็จ: ' + err.message);
+  }
+};
+
+// 6. ปุ่มแคปภาพหน้าจอ (Snapshot ตามการหมุน/กลับด้าน/แสงปัจจุบัน)
+document.getElementById('btnSnap').onclick = () => {
+  if (!video.videoWidth || !video.videoHeight) {
+    alert('ยังไม่มีสัญญาณภาพจากกล้อง');
+    return;
+  }
+  const isRotated90 = (state.rotate % 180 !== 0);
+  const canvas = document.createElement('canvas');
+  canvas.width = isRotated90 ? video.videoHeight : video.videoWidth;
+  canvas.height = isRotated90 ? video.videoWidth : video.videoHeight;
+  const ctx = canvas.getContext('2d');
+
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate(state.rotate * Math.PI / 180);
+  ctx.scale(state.flipH, state.flipV);
+  ctx.filter = `brightness(${brightInput.value}) contrast(${contrastInput.value})`;
+  ctx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2, video.videoWidth, video.videoHeight);
+
+  canvas.toBlob(async (blob) => {
+    if (blob) await saveBlobToTarget(blob, `repair_${getTimestamp()}.png`);
+  }, 'image/png');
+};
+
+// 7. ปุ่มบันทึกวิดีโอ (MediaRecorder)
+btnRec.onclick = () => {
+  if (!state.stream) {
+    alert('ยังไม่มีสัญญาณภาพจากกล้อง');
+    return;
+  }
+  if (mediaRecorder && mediaRecorder.state === 'recording') {
+    mediaRecorder.stop();
+    return;
+  }
+
+  recChunks = [];
+  const mimeTypes = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+  const mimeType = mimeTypes.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  mediaRecorder = new MediaRecorder(state.stream, mimeType ? { mimeType } : undefined);
+
+  mediaRecorder.ondataavailable = (e) => {
+    if (e.data && e.data.size > 0) recChunks.push(e.data);
+  };
+
+  mediaRecorder.onstop = async () => {
+    clearInterval(recTimer);
+    recBadge.style.display = 'none';
+    btnRec.classList.remove('recording');
+    btnRec.textContent = 'บันทึกวิดีโอ';
+    const blob = new Blob(recChunks, { type: mimeType || 'video/webm' });
+    await saveBlobToTarget(blob, `repair_${getTimestamp()}.webm`);
+  };
+
+  mediaRecorder.start();
+  recSeconds = 0;
+  recTimeEl.textContent = '00:00';
+  recBadge.style.display = 'flex';
+  btnRec.classList.add('recording');
+  btnRec.textContent = 'หยุดอัด';
+
+  recTimer = setInterval(() => {
+    recSeconds++;
+    const m = String(Math.floor(recSeconds / 60)).padStart(2, '0');
+    const s = String(recSeconds % 60).padStart(2, '0');
+    recTimeEl.textContent = `${m}:${s}`;
+  }, 1000);
+};
+
+// 8. ปุ่มควบคุมเสริมอื่นๆ
+document.getElementById('btnCross').onclick = (e) => {
+  const show = crosshair.style.display !== 'block';
+  crosshair.style.display = show ? 'block' : 'none';
+  e.target.classList.toggle('active', show);
+};
+
+document.getElementById('btnRotate').onclick = () => {
+  state.rotate = (state.rotate + 90) % 360;
+  updateTransform();
+};
+
+document.getElementById('btnFlipH').onclick = (e) => {
+  state.flipH *= -1;
+  e.target.classList.toggle('active', state.flipH === -1);
+  updateTransform();
+};
+
+document.getElementById('btnFlipV').onclick = (e) => {
+  state.flipV *= -1;
+  e.target.classList.toggle('active', state.flipV === -1);
+  updateTransform();
+};
+
+document.getElementById('btnFreeze').onclick = (e) => {
+  state.frozen = !state.frozen;
+  if (state.frozen) video.pause(); else video.play();
+  e.target.classList.toggle('active', state.frozen);
+};
+
+document.getElementById('btnReset').onclick = () => {
+  state.scale = 1; state.panX = 0; state.panY = 0;
+  state.flipH = 1; state.flipV = 1; state.rotate = 0;
+  zoomInput.value = 1; brightInput.value = 1; contrastInput.value = 1;
+  document.querySelectorAll('#controls button.active').forEach(b => {
+    if (b.id !== 'btnCross' && b.id !== 'btnFreeze') b.classList.remove('active');
+  });
+  updateTransform();
+};
+
+document.getElementById('btnFull').onclick = () => toggleFullScreen();
+
+// 9. อ่านเบอร์ IC ด้วย OCR (Tesseract.js)
+document.getElementById('btnOCR').onclick = async () => {
+  if (!video.videoWidth || !video.videoHeight) {
+    alert('ยังไม่มีสัญญาณภาพจากกล้อง');
+    return;
+  }
+
+  const ocrBox = document.getElementById('ocrBox');
+  const ocrText = document.getElementById('ocrText');
+  ocrBox.style.display = 'block';
+  ocrText.textContent = 'กำลังอ่านตัวอักษรบนภาพ...';
+
+  const isRotated90 = (state.rotate % 180 !== 0);
+  const canvas = document.createElement('canvas');
+  canvas.width = isRotated90 ? video.videoHeight : video.videoWidth;
+  canvas.height = isRotated90 ? video.videoWidth : video.videoHeight;
+  const ctx = canvas.getContext('2d');
+
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate(state.rotate * Math.PI / 180);
+  ctx.scale(state.flipH, state.flipV);
+  ctx.filter = 'grayscale(100%) contrast(250%) brightness(110%)';
+  ctx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2, video.videoWidth, video.videoHeight);
+
+  try {
+    const result = await Tesseract.recognize(canvas.toDataURL('image/png'), 'eng', {
+      tessedit_char_whitelist: '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-/'
+    });
+    const text = result.data.text.trim().replace(/\n+/g, ' | ');
+    ocrText.textContent = text || 'ไม่พบตัวอักษรที่ชัดเจน (ลองซูมหรือปรับแสงเพิ่ม)';
+  } catch (err) {
+    ocrText.textContent = 'OCR ทำงานผิดพลาด: ' + err.message;
+  }
+};
+
+// เริ่มทำงาน
+startCamera();
+</script>
+</body>
+</html>
